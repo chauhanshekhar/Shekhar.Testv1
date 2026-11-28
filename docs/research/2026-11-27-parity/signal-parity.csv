@@ -1,0 +1,19 @@
+Status,Symbol,Side,MinuteIst,LiveSignalId,BacktestBlockedBy,BacktestReasonOrPath,LiveBlockedBy,LiveReason,Note,BacktestPnlRs,BacktestExitReason,PremiumSource,LivePnlRs
+MATCH,SENSEX,PUT,2026-11-27 10:54,10456,"","AND_CHAIN","","","live SINGLE/Directional/Breakdown status=CLOSED exit=PROTECTED_SL_HIT",-68.00,"PROTECTED_SL_HIT",OptionMinuteHistory,-68.00
+MATCH,NIFTY,PUT,2026-11-27 11:02,10457,"","AND_CHAIN","","","live SINGLE/Directional/Breakdown status=CLOSED exit=OPTION_SL_HIT",-2346.36,"OPTION_SL_HIT",OptionMinuteHistory,-4667.00
+BACKTEST_ONLY_STATEFUL,SENSEX,PUT,2026-11-27 11:05,,"","AND_CHAIN","OnePositionGate","Open position exists — new signal suppressed (SENSEX); holding SignalId=10457 NIFTY PUT status=ACTIVE","live cycles in minute=48 anyGenerated=0",+2627.67,"PROTECTED_SL_HIT",OptionMinuteHistory,
+BACKTEST_ONLY_STATEFUL,NIFTY,PUT,2026-11-27 11:06,,"","AND_CHAIN","OnePositionGate","Open position exists — new signal suppressed (NIFTY); holding SignalId=10457 NIFTY PUT status=ACTIVE","live cycles in minute=48 anyGenerated=0",+3550.11,"TRAILING_SL_HIT",OptionMinuteHistory,
+MATCH,SENSEX,PUT,2026-11-27 11:17,10458,"","AND_CHAIN","","","live SINGLE/Directional/Trend status=CLOSED exit=INDEX_SL_HIT",+2744.00,"PROTECTED_SL_HIT",OptionMinuteHistory,+2659.00
+BACKTEST_ONLY_STATEFUL,BANKNIFTY,PUT,2026-11-27 11:25,,"","AND_CHAIN","OnePositionGate","Open position exists — new signal suppressed (BANKNIFTY); holding SignalId=10458 SENSEX PUT status=ACTIVE","live cycles in minute=47 anyGenerated=0",0.00,"PROTECTED_SL_HIT",OptionMinuteHistory,
+MATCH,BANKNIFTY,PUT,2026-11-27 13:15,10459,"","AND_CHAIN","","","live SINGLE/Directional/Breakdown status=CLOSED exit=PROTECTED_SL_HIT",-81.00,"PROTECTED_SL_HIT",OptionMinuteHistory,-81.00
+BACKTEST_ONLY_STATEFUL,SENSEX,PUT,2026-11-27 13:15,,"","AND_CHAIN","OnePositionGate","Open position exists — new signal suppressed (SENSEX); holding SignalId=10459 BANKNIFTY PUT status=ORDER_PLACED","live cycles in minute=39 anyGenerated=0",0.00,"PROTECTED_SL_HIT",OptionMinuteHistory,
+BACKTEST_ONLY_STATEFUL,BANKNIFTY,PUT,2026-11-27 13:17,,"","AND_CHAIN","OnePositionGate","Open position exists — new signal suppressed (BANKNIFTY); holding SignalId=10459 BANKNIFTY PUT status=ACTIVE","live cycles in minute=45 anyGenerated=0",0.00,"PROTECTED_SL_HIT",OptionMinuteHistory,
+BACKTEST_ONLY_STATEFUL,SENSEX,PUT,2026-11-27 13:20,,"","AND_CHAIN","OnePositionGate","Open position exists — new signal suppressed (SENSEX); holding SignalId=10459 BANKNIFTY PUT status=ACTIVE","live cycles in minute=44 anyGenerated=0",0.00,"PROTECTED_SL_HIT",OptionMinuteHistory,
+BACKTEST_ONLY_STATEFUL,BANKNIFTY,PUT,2026-11-27 13:30,,"","AND_CHAIN","DuplicateSignalGate","Cooldown active after PROTECTED_SL_HIT","live cycles in minute=38 anyGenerated=0",-2386.45,"OPTION_SL_HIT",OptionMinuteHistory,
+MATCH,SENSEX,PUT,2026-11-27 13:34,10460,"","AND_CHAIN","","","live SINGLE/Directional/Trend status=CLOSED exit=OPTION_SL_HIT",-1732.00,"OPTION_SL_HIT",OptionMinuteHistory,-1732.00
+MATCH,BANKNIFTY,PUT,2026-11-27 14:45,10461,"","AND_CHAIN","","","live SINGLE/Directional/Breakdown status=CLOSED exit=PROTECTED_SL_HIT",0.00,"PROTECTED_SL_HIT",OptionMinuteHistory,0.00
+
+TOTAL_BACKTEST,,,,,"all replay entries: 13 trades, 3 win / 10 loss",,,,,+2307.97,,,
+TOTAL_BACKTEST_EXCL_STATEFUL,,,,,"without entries a live position/cooldown blocked: 6 trades, 1 win / 5 loss",,,,,-1483.36,,,
+TOTAL_MATCH,,,,,"signals both took (backtest vs live): 6 trades, 1 win / 5 loss",,,,,-1483.36,,,-3889.00
+TOTAL_LIVE,,,,,"real signals (TradeJournal): 6 trades, 1 win / 5 loss",,,,,,,,-3889.00

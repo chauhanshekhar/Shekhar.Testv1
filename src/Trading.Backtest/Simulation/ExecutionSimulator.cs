@@ -135,6 +135,75 @@ public sealed class ExecutionSimulator
     /// <summary>Research only (--fixed-target): target distance when it differs from <see cref="FixedBracketPoints"/> (the stop distance).</summary>
     public double? FixedTargetPoints { get; init; }
 
+    /// <summary>
+    /// Per-second exit paths (SignalOptionTicks) for entries live also took. When an entry finds one, the exit replay runs on those
+    /// ticks, from the live fill premium, and continues on the minute path only after the last tick (Trade.ExitSource says which
+    /// decided the exit). Null (--exit-ticks off, or no table/rows) = minute replay for every trade, as before.
+    /// </summary>
+    public TickPathIndex? Ticks { get; init; }
+
+    /// <summary>
+    /// Index ticks for replaying StaleEntryGate (--stale-entry-replay). Null = the gate is not replayed, as before.
+    /// The live gate fires on the latest tick at the moment the signal is built, which is not always the start of the minute (the first
+    /// minute-start tick of a setup that live fired 19 s into the minute can pass while the live tick blocked), so the decision time is
+    /// minute start + <see cref="StaleEntryOffsetSeconds"/>. That offset is an assumption, not a measurement of the live second.
+    /// </summary>
+    public IndexTickIndex? StaleEntryTicks { get; init; }
+
+    /// <summary>Seconds after the decision minute at which the stale-entry tick is read. See <see cref="StaleEntryTicks"/>.</summary>
+    public int StaleEntryOffsetSeconds { get; init; }
+
+    private Trading.Backtest.Entry.CrossIndexReplay? _parityCrossIndex;
+
+    /// <summary>
+    /// StaleEntryGate for ONE decision minute, using the real live gate maths (<see cref="StaleEntryGate.Evaluate"/>) on the latest
+    /// recorded index tick. Entry = the last closed 1m close, stop = the replay's ATR index stop, limit = the live StrategySettings row.
+    /// Null = proceed (gate off, no ticks, or the tick is inside the limit).
+    /// </summary>
+    internal string? StaleEntryBlock(MarketPoint p, string signalType)
+    {
+        if (StaleEntryTicks is null || !_settings.GetBool(StaleEntryGate.EnableKey, p.Symbol, false))
+            return null;
+
+        if (!_exit.Symbols.TryGetValue(p.Symbol, out var cfg))
+            return null;
+
+        if (StaleEntryTicks.LastAtOrBefore(p.Symbol, p.TimeIst.AddSeconds(StaleEntryOffsetSeconds), TimeSpan.FromSeconds(10)) is not { } tick)
+            return null;
+
+        var stopPoints = (decimal)_exit.IndexStopPoints(p, cfg);
+        var entry = (decimal)p.Ltp;
+        var stop = signalType == TradingConst.SignalType.PUT ? entry + stopPoints : entry - stopPoints;
+        var maxAdverseR = _settings.GetDecimal(StaleEntryGate.MaxAdverseKey, p.Symbol, StaleEntryGate.DefaultMaxAdverseR);
+
+        var reason = StaleEntryGate.Evaluate(signalType, entry, stop, tick.Price, maxAdverseR);
+        return reason is null ? null : $"{reason} [tick {tick.Time:HH:mm:ss}] ({p.Symbol})";
+    }
+
+    /// <summary>
+    /// CrossIndexAgreementGate for ONE decision minute (signal-parity rows, which have no queue). Same gate, same settings rows and the
+    /// same closed-bar rules as the stateful <see cref="Run"/>; null = proceed, or the gate is off / not configured for replay.
+    /// </summary>
+    public string? CrossIndexBlock(IReadOnlyList<SymbolData> data, MarketPoint p, TradeSide side)
+    {
+        if (CrossIndexSymbols is not { Count: > 0 } active)
+            return null;
+
+        var symbol = p.Symbol;
+        if (!_settings.GetBool(CrossIndexAgreementGate.EnableKey, symbol, false))
+            return null;
+
+        _parityCrossIndex ??= new Trading.Backtest.Entry.CrossIndexReplay(data.Select(x => (x.Symbol, x.Bars)), active);
+
+        return _parityCrossIndex.Block(
+            symbol,
+            side == TradeSide.Call ? TradingConst.SignalType.CALL : TradingConst.SignalType.PUT,
+            p.TimeUtc,
+            _settings.GetInt(CrossIndexAgreementGate.SideKey, symbol, CrossIndexAgreementGate.SideBoth),
+            _settings.GetInt(CrossIndexAgreementGate.LookbackKey, symbol, CrossIndexAgreementGate.DefaultLookback),
+            _settings.GetInt(CrossIndexAgreementGate.MinAgreeKey, symbol, CrossIndexAgreementGate.DefaultMinAgree));
+    }
+
     /// <param name="quotes">Real entry quotes from the database for days without OptionMinuteHistory (null = average-premium model).</param>
     public ExecutionSimulator(
         EntryEvaluator entry,
@@ -397,6 +466,14 @@ public sealed class ExecutionSimulator
                     continue;
                 }
 
+                // StaleEntryGate (live post-gate, after DuplicateSignalGate / RiskGate / IndexStopFloorGate, before EarlyTrendGate). Off unless
+                // --stale-entry-replay supplied the index ticks.
+                if (StaleEntryBlock(p, signalType) is not null)
+                {
+                    Rej("StaleEntryGate");
+                    continue;
+                }
+
                 // CrossIndexAgreementGate (live post-gate, after SessionTrendGate and before HandoffCooldownGate).
                 if (crossIndex is not null &&
                     _settings.GetBool(CrossIndexAgreementGate.EnableKey, symbol, false) &&
@@ -608,7 +685,22 @@ public sealed class ExecutionSimulator
             path = indexMoves.Select(m => m * delta).ToArray();
         }
 
-        var r = _exit.IndexStopPoints(p, cfg) * delta;
+        var indexStopPoints = _exit.IndexStopPoints(p, cfg);
+        var r = indexStopPoints * delta;
+
+        // Live held this option: replay its exit on the premiums ExitWorker acted on, every second, from the live fill, then on the
+        // minute path after the last recorded tick (only reached when the replay is still open where live had already exited).
+        TickRegion? tickRegion = null;
+        IReadOnlyList<DateTime> stepTimesUtc = closeTimes;
+        if (Ticks is not null && FixedBracketPoints is null && opt.StopModel == StopModel.Live &&
+            Ticks.Find(p.Symbol, side, p.TimeIst) is { } tp)
+        {
+            var built = BuildTickPath(tp, p, sign, path, closeTimes, source == PremiumSource.OptionMinuteHistory ? entryPremium : (double?)null);
+            path = built.Path;
+            stepTimesUtc = built.TimesUtc;
+            entryPremium = tp.EntryPremium;
+            tickRegion = new TickRegion(built.TickSteps, built.IndexMoves, indexStopPoints, indexStopPoints * _exit.T1Mult / _exit.StopMult);
+        }
 
         var local = cfg with
         {
@@ -616,6 +708,7 @@ public sealed class ExecutionSimulator
             EntryPremium = entryPremium
         };
 
+        var touchLow = tickRegion is null && (opt.StopTouchLow || StopTouchLow);
         var replay = FixedBracketPoints is { } bracket
             ? ExitReplay.RunFixedBracket(path, bracket, cfg.Lots ?? _exit.Lots, FixedTargetPoints)
             : ExitReplay.Run(
@@ -627,8 +720,13 @@ public sealed class ExecutionSimulator
                 opt.StopModel,
                 side == TradeSide.Call,
                 opt.StopFillAtClose,
-                opt.StopTouchLow || StopTouchLow ? path.Select((m, i) => m - delta * adverseMoves[i]).ToArray() : null,
-                opt.StopTouchLow || StopTouchLow ? path.Select((m, i) => m + delta * favorableMoves[i]).ToArray() : null);
+                touchLow ? path.Select((m, i) => m - delta * adverseMoves[i]).ToArray() : null,
+                touchLow ? path.Select((m, i) => m + delta * favorableMoves[i]).ToArray() : null,
+                tickRegion);
+
+        var exitSource = tickRegion is null ? ExitSources.Minute
+            : replay.ExitStep < tickRegion.Steps ? ExitSources.Tick
+            : ExitSources.TickThenMinute;
 
         var pnl = replay.PnlPoints * cfg.LotSize;
 
@@ -636,8 +734,8 @@ public sealed class ExecutionSimulator
             ? c.Cost(replay.Orders, cfg.LotSize, cfg.Lots ?? _exit.Lots)
             : null;
 
-        var exitUtc = closeTimes[
-            Math.Min(replay.ExitStep, closeTimes.Count - 1)];
+        var exitUtc = stepTimesUtc[
+            Math.Min(replay.ExitStep, stepTimesUtc.Count - 1)];
 
         return new Trade(
             p.Symbol,
@@ -670,6 +768,55 @@ public sealed class ExecutionSimulator
                             p.SessionOpen > 0
                     ? Math.Abs(p.Ltp - p.SessionOpen) /
                       (p.DayHigh - p.DayLow)
-                    : null));
+                    : null),
+            ExitSource: exitSource);
     }
+
+    internal sealed record TickPathBuild(double[] Path, DateTime[] TimesUtc, int TickSteps, double[] IndexMoves);
+
+    /// <summary>
+    /// Tick steps first (premium move from the live fill, underlying move in favour from the replay's entry index level), then the
+    /// minute steps that close after the last tick. <paramref name="minuteEntryPremium"/> is the absolute premium the minute path is
+    /// measured from (OptionMinuteHistory); null = the minute path is a delta model and is used as a move from entry unchanged.
+    /// </summary>
+    internal static TickPathBuild BuildTickPath(
+        TickPath tp, MarketPoint p, double sign, IReadOnlyList<double> minutePath, IReadOnlyList<DateTime> minuteCloseUtc, double? minuteEntryPremium)
+    {
+        var path = new List<double>(tp.OptionLtp.Length + minutePath.Count);
+        var times = new List<DateTime>(path.Capacity);
+        var index = new List<double>(tp.OptionLtp.Length);
+        var lastTickUtc = DateTime.MinValue;
+
+        for (var i = 0; i < tp.OptionLtp.Length; i++)
+        {
+            var tUtc = DateTime.SpecifyKind(tp.TimesIst[i] - SessionClock.IstOffset, DateTimeKind.Utc);
+            if (tUtc < p.TimeUtc)
+                continue;   // never before the replay's own entry minute
+            path.Add(tp.OptionLtp[i] - tp.EntryPremium);
+            // No underlying on a tick: no index level can trigger on it (0 is neither T1 nor the stop).
+            index.Add(tp.UnderlyingLtp[i] > 0 ? sign * (tp.UnderlyingLtp[i] - p.Ltp) : 0);
+            times.Add(tUtc);
+            lastTickUtc = tUtc;
+        }
+
+        var tickSteps = path.Count;
+        var shift = minuteEntryPremium is { } m ? m - tp.EntryPremium : 0.0;
+        for (var q = 0; q < minutePath.Count; q++)
+        {
+            if (minuteCloseUtc[q] <= lastTickUtc)
+                continue;
+            path.Add(minutePath[q] + shift);
+            times.Add(minuteCloseUtc[q]);
+        }
+
+        return new TickPathBuild(path.ToArray(), times.ToArray(), tickSteps, index.ToArray());
+    }
+}
+
+/// <summary>What decided a simulated exit: per-second live ticks, minute data, or minute data after the ticks ran out.</summary>
+public static class ExitSources
+{
+    public const string Minute = "Minute";
+    public const string Tick = "Tick";
+    public const string TickThenMinute = "TickThenMinute";
 }

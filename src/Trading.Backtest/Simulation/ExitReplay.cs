@@ -4,6 +4,12 @@ using Trading.Worker.Exits;
 
 namespace Trading.Backtest.Simulation;
 
+/// <summary>
+/// The per-second head of a replay path (see <see cref="ExitReplay.Run"/>). <paramref name="IndexMoves"/> is the underlying move in
+/// favour of the position at each tick step (index points, entry = 0); the index levels are the signal's 1R stop and index T1 in points.
+/// </summary>
+public sealed record TickRegion(int Steps, IReadOnlyList<double> IndexMoves, double IndexStopPoints, double IndexT1Points);
+
 public sealed record ReplayResult(
     double PnlPoints, string ExitReason, int ExitStep, int Orders, int PartialSales,
     bool ReachedT1, bool ReachedMid, bool ReachedFinal, double MaxFavorable, double MaxAdverse);
@@ -23,10 +29,17 @@ public sealed record ReplayResult(
 public static class ExitReplay
 {
     /// <param name="path">premium move after entry at each following minute close (entry = 0); never null</param>
-    /// <param name="indexMovePerPremium">index points per premium point (1 / delta) - used for the index-T1 lock</param>
+    /// <param name="tick">
+    /// Optional per-second region: the first <see cref="TickRegion.Steps"/> steps of <paramref name="path"/> are the premiums the live
+    /// ExitWorker actually acted on (SignalOptionTicks), not minute closes. On those steps the replay behaves like ExitWorker's
+    /// per-second cycle in paper mode: every exit and partial fills at that tick's premium (paper books exitPrice = optionLtp), and the
+    /// index T1 lock and index stop (conditions 3 and 6) use the recorded underlying instead of the premium proxy. Null = minute replay,
+    /// unchanged.
+    /// </param>
     public static ReplayResult Run(
         IReadOnlyList<double> path, double r, double atr, SymbolExitSettings cfg, ExitModel model, StopModel stopModel,
-        bool isCall = true, bool stopFillAtClose = false, IReadOnlyList<double>? lowPath = null, IReadOnlyList<double>? highPath = null)
+        bool isCall = true, bool stopFillAtClose = false, IReadOnlyList<double>? lowPath = null, IReadOnlyList<double>? highPath = null,
+        TickRegion? tick = null)
     {
         var live = stopModel == StopModel.Live;
         var lots = cfg.Lots ?? model.Lots;
@@ -59,6 +72,9 @@ public static class ExitReplay
         {
             var pm = path[step];
             last = pm;
+            var onTick = tick is not null && step < tick.Steps;
+            // Paper fills every exit at the premium of the cycle that decided it; on minute steps the level is the estimate.
+            double At(double level) => onTick ? pm : level;
             // The peak drives the trailing stop and the step-lock level, and live sees every second, so with an estimated minute high
             // (--stop-touch low) the peak uses it. Targets and the close-based tests still use the close.
             var peak = highPath is not null && step < highPath.Count ? Math.Max(pm, highPath[step]) : pm;
@@ -85,7 +101,8 @@ public static class ExitReplay
             }
 
             // 3. index T1: no exit, locks a protected stop (never lowers one that is already armed)
-            if (live && !indexT1Hit && pm >= indexT1Premium)
+            var indexT1Reached = onTick ? tick!.IndexMoves[step] >= tick.IndexT1Points : pm >= indexT1Premium;
+            if (live && !indexT1Hit && indexT1Reached)
             {
                 indexT1Hit = true;
                 var lockProfit = pm;
@@ -102,7 +119,7 @@ public static class ExitReplay
             {
                 prot = 0.0;
                 if (cfg.PartialSaleAtArm && ExitDecisionService.ShouldSellHalfAtArm(open, SignalStatus.Active) && stage == 0)
-                    Sell(CeilHalf(open), cfg.Buffer);
+                    Sell(CeilHalf(open), At(cfg.Buffer));
             }
 
             // 3c. step-lock
@@ -124,9 +141,13 @@ public static class ExitReplay
                     : TradingConst.ExitReason.ForOptionStop((decimal)(entry + optSl), (decimal)entry);
                 // Default: fill at the stop level (the broker SL_M owns the exit). stopFillAtClose: the check runs on a minute close, so a close
                 // already below the stop is the better estimate of the live fill (real PROTECTED_SL_HIT exits filled below the stop on 34 of 36).
-                var fill = stopFillAtClose ? Math.Min(stop, pm) : stop;
+                var fill = stopFillAtClose || onTick ? Math.Min(stop, pm) : stop;
                 return Done(pnl + open * fill, reason, step);
             }
+
+            // 6. index stop (market structure failed) - only where the underlying was recorded with the premium (tick steps).
+            if (onTick && tick!.IndexStopPoints > 0 && tick.IndexMoves[step] <= -tick.IndexStopPoints)
+                return Done(pnl + open * pm, TradingConst.ExitReason.IndexSlHit, step);
 
             // 7L / 8L ladder, otherwise 7 (T2 full exit) and 8 (T1 partial)
             if (cfg.Ladder)
@@ -137,18 +158,18 @@ public static class ExitReplay
                 {
                     case ExitDecisionService.LadderAction.FinalExit:
                         reachedMid = true; reachedT1 = true;
-                        return Done(pnl + open * final, TradingConst.ExitReason.OptionT5Hit, step);
+                        return Done(pnl + open * At(final), TradingConst.ExitReason.OptionT5Hit, step);
                     case ExitDecisionService.LadderAction.T1FullExit:
                         reachedT1 = true;
-                        return Done(pnl + t1, TradingConst.ExitReason.OptionT1Hit, step);
+                        return Done(pnl + At(t1), TradingConst.ExitReason.OptionT1Hit, step);
                     case ExitDecisionService.LadderAction.SellAtMid:
                         reachedMid = true; reachedT1 = true;
-                        Sell(CeilHalf(open), mid);
+                        Sell(CeilHalf(open), At(mid));
                         break;
                     case ExitDecisionService.LadderAction.SellAtT1:
                         // a gap straight past the middle target books the T1 sale first; the mid sale follows next minute
                         reachedT1 = true;
-                        Sell(CeilHalf(open), t1);
+                        Sell(CeilHalf(open), At(t1));
                         break;
                 }
             }
@@ -161,13 +182,13 @@ public static class ExitReplay
                 if (t2Action == ExitDecisionService.T2PartialAction.SellAtT1)
                 {
                     reachedT1 = true;
-                    if (stage == 0) Sell(CeilHalf(open), t1);
+                    if (stage == 0) Sell(CeilHalf(open), At(t1));
                     continue;
                 }
                 if (t2Action == ExitDecisionService.T2PartialAction.SellAtT2)
                 {
                     reachedT1 = true;
-                    Sell(CeilHalf(open), t2);
+                    Sell(CeilHalf(open), At(t2));
                     continue;
                 }
                 if (t2Action == ExitDecisionService.T2PartialAction.Hold)
@@ -179,14 +200,14 @@ public static class ExitReplay
                 if (pm >= t2)
                 {
                     reachedT1 = true;
-                    return Done(pnl + open * t2, TradingConst.ExitReason.OptionT2Hit, step);
+                    return Done(pnl + open * At(t2), TradingConst.ExitReason.OptionT2Hit, step);
                 }
                 if (pm >= t1 && stage == 0)
                 {
                     reachedT1 = true;
                     if (open == 1)
-                        return Done(pnl + t1, TradingConst.ExitReason.OptionT1Hit, step);
-                    Sell(CeilHalf(open), t1);
+                        return Done(pnl + At(t1), TradingConst.ExitReason.OptionT1Hit, step);
+                    Sell(CeilHalf(open), At(t1));
                 }
             }
 
