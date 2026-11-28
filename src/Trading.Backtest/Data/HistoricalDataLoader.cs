@@ -236,6 +236,49 @@ public sealed class HistoricalDataLoader
             .ToListAsync(ct);
     }
 
+    /// <summary>
+    /// SignalOptionTicks from <paramref name="fromIst"/> joined to their Signals rows, as the index the exit replay drives per-second exits
+    /// from. Null when the table does not exist yet or has no rows (the replay then stays on minute data). Read-only.
+    /// </summary>
+    public async Task<TickPathIndex?> LoadTickPathsAsync(DateTime fromIst, CancellationToken ct = default)
+    {
+        List<SignalOptionTick> ticks;
+        try
+        {
+            ticks = await LoadSignalOptionTicksAsync(fromIst, ct);
+        }
+        catch (Exception)
+        {
+            return null;   // table not created yet (docs/add-signal-option-ticks.sql)
+        }
+        if (ticks.Count == 0)
+            return null;
+
+        var ids = ticks.Select(t => t.SignalId).Distinct().ToList();
+        await using var db = new TradingDbContext(_options);
+        var signals = await db.Signals
+            .AsNoTracking()
+            .Where(s => ids.Contains(s.Id))
+            .Select(s => new TickSignalRow { Id = s.Id, Symbol = s.Symbol, SignalType = s.SignalType, CreatedOn = s.CreatedOn, OptionLtp = s.OptionLtp })
+            .ToListAsync(ct);
+        return new TickPathIndex(ticks, signals);
+    }
+
+    /// <summary>
+    /// Index ticks (MarketTicks) from <paramref name="fromIst"/>, for replaying StaleEntryGate. Only the three columns it needs are read.
+    /// Null when the table has no rows from that date (ticks are kept 7 days, so older days cannot be replayed). Read-only.
+    /// </summary>
+    public async Task<IndexTickIndex?> LoadIndexTicksAsync(DateTime fromIst, CancellationToken ct = default)
+    {
+        await using var db = new TradingDbContext(_options);
+        var rows = await db.MarketTicks
+            .AsNoTracking()
+            .Where(t => t.TickTime >= fromIst)
+            .Select(t => new IndexTickRow(t.Symbol, t.TickTime, t.LastPrice))
+            .ToListAsync(ct);
+        return rows.Count == 0 ? null : new IndexTickIndex(rows);
+    }
+
     /// <summary>Live exit reason and time per signal id (read-only projection).</summary>
     public async Task<Dictionary<long, (string Reason, DateTime? Time)>> LoadSignalExitsAsync(IReadOnlyCollection<long> signalIds, CancellationToken ct = default)
     {

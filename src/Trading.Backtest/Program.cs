@@ -228,8 +228,28 @@ internal static class Program
         // Real entry quotes (Signals / IndicatorSnapshots) for the days OptionMinuteHistory does not cover.
         var quoteRows = await loader.LoadEntryQuotesAsync(from + SessionClock.IstOffset);
         var quotes = quoteRows.Count > 0 ? new EntryQuoteIndex(quoteRows) : null;
+
+        // Per-second exit paths (SignalOptionTicks) for the options live held; --exit-ticks off keeps every exit on minute data.
+        var exitTicks = o.Get("exit-ticks", "on").Equals("off", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : await loader.LoadTickPathsAsync(from + SessionClock.IstOffset);
+        Console.WriteLine(exitTicks is null
+            ? "Exit ticks: none (minute exits only)"
+            : $"Exit ticks: {exitTicks.Count} live signals with SignalOptionTicks - their exits replay per second (ExitSource=Tick)");
+        // StaleEntryGate replay (opt-in): --stale-entry-replay <seconds after the decision minute at which the live tick is read>.
+        // Index ticks are kept 7 days, so only recent days can be replayed. Off by default; nothing changes without the flag.
+        IndexTickIndex? staleTicks = null;
+        var staleOffset = 0;
+        if (o.Has("stale-entry-replay"))
+        {
+            int.TryParse(o.Get("stale-entry-replay", "0"), out staleOffset);
+            staleTicks = await loader.LoadIndexTicksAsync(from + SessionClock.IstOffset);
+            Console.WriteLine(staleTicks is null
+                ? "Stale-entry replay: no MarketTicks from the start date (kept 7 days) - StaleEntryGate NOT replayed"
+                : $"Stale-entry replay: {staleTicks.Count} index ticks, decision tick read {staleOffset}s into the minute (an assumption - live fires on the first cycle where every condition holds)");
+        }
         Console.WriteLine(
-            $"Entry quotes from DB (for days without option minute history): {quoteRows.Count(q => q.Origin == "Signals")} from Signals, " +
+            $"Entry quotes from DB (for days without option minute history):{quoteRows.Count(q => q.Origin == "Signals")} from Signals, " +
             $"{quoteRows.Count(q => q.Origin == "IndicatorSnapshots")} from IndicatorSnapshots");
 
         var data = new List<SymbolData>();
@@ -383,8 +403,11 @@ internal static class Program
             var simulator = new ExecutionSimulator(evaluator, live, exit, options, quotes)
             {
                 CrossIndexSymbols = instruments.Select(i => i.Symbol).ToList(),
+                StaleEntryTicks = staleTicks,
+                StaleEntryOffsetSeconds = staleOffset,
                 FixedBracketPoints = fixedBracket,
                 FixedTargetPoints = fixedTarget,
+                Ticks = exitTicks,
             };
 
             // Research only: --only-symbols SENSEX,BANKNIFTY keeps every symbol's bars (cross-index gate) but only trades these.
@@ -441,7 +464,7 @@ internal static class Program
             // P&L: every replay entry is priced with the grid's exit replay (live stop ladder, real option prices where stored);
             // every real signal with its TradeJournal P&L.
             var parityExit = ExitModel.From(live, trading, exitInputs.AvgDelta, exitInputs.AvgPremium, exitInputs.LotSizes);
-            var paritySimulator = new ExecutionSimulator(parityEvaluator, live, parityExit, options, quotes) { StopFillAtClose = o.Get("stop-fill", "") == "close", StopTouchLow = o.Get("stop-touch", "") == "low" };
+            var paritySimulator = new ExecutionSimulator(parityEvaluator, live, parityExit, options, quotes) { Ticks = exitTicks, CrossIndexSymbols = instruments.Select(i => i.Symbol).ToList(), StaleEntryTicks = staleTicks, StaleEntryOffsetSeconds = staleOffset, StopFillAtClose = o.Get("stop-fill", "") == "close", StopTouchLow = o.Get("stop-touch", "") == "low" };
             var livePnl = await loader.LoadLivePnlBySignalAsync(liveSignals.Select(x => x.Id).ToList());
 
             // Only decision minutes from --from onward; the earlier bars were loaded to warm the indicators up.
@@ -908,8 +931,8 @@ internal static class Program
                 yield return $"{symbol}: MinDirectionalConfidence is active - the confidence floor is not replayed.";
 
             if (live.GetBool("EnableCrossIndexAgreementGate", symbol, false))
-                yield return $"{symbol}: CrossIndexAgreementGate is replayed on the simulated trades (backtest-trades and grid) from the other active indices' closed 1m bars, " +
-                             "not on the per-minute signal-parity rows; the active set is today's TradingInstruments.";
+                yield return $"{symbol}: CrossIndexAgreementGate is replayed (signal-parity rows, backtest-trades and grid) from the other active indices' closed 1m bars; " +
+                             "the active set is today's TradingInstruments.";
 
             if (live.GetBool("EnableConsecutiveLossGate", symbol, true))
                 yield return $"{symbol}: ConsecutiveLossGate is on - replayed on the simulated trades (backtest-trades and grid), " +

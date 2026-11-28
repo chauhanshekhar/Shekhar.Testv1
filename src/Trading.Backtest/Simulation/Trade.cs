@@ -28,7 +28,9 @@ public sealed record Trade(
     /// conditions that produced each trade - in particular on a run with the RSI filter OFF, which
     /// is the only way to see the base rate across RSI values rather than the band's own selection.
     /// </summary>
-    EntryContext? Entry = null)
+    EntryContext? Entry = null,
+    /// <summary><see cref="ExitSources"/>: Tick when the per-second live path decided the exit, Minute otherwise.</summary>
+    string ExitSource = ExitSources.Minute)
 {
     public DateOnly TradeDate => DateOnly.FromDateTime(EntryUtc + Data.SessionClock.IstOffset);
 

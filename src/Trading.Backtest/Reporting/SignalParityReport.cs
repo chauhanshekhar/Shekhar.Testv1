@@ -66,6 +66,12 @@ public static class SignalParityReport
             if (verdicts.TryGetValue(key, out var v)) return v;
             if (!pointBy.TryGetValue((symbol, minute), out var p)) return null;
             v = evaluator.Evaluate(p, side);
+
+            // CrossIndexAgreementGate is a pure function of the other indices' closed bars, so it is replayed here too instead of
+            // leaving live-blocked minutes as BACKTEST_ONLY. Needs the simulator (it carries the settings and the active symbols).
+            if (v.Candidate && simulator?.CrossIndexBlock(data, p, side) is { } crossIndexReason)
+                v = EntryVerdict.GateBlock("CrossIndexAgreementGate", crossIndexReason, v.Path);
+
             verdicts[key] = v;
             return v;
         }
