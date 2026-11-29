@@ -18,9 +18,14 @@ echo Building Worker...
 docker build -t trading-worker-paper:latest -f src\Trading.Worker\Dockerfile src
 if errorlevel 1 goto error
 
+echo Building MCX recorder...
+docker build -t trading-mcx-paper:latest -f src\Trading.Mcx\Dockerfile src
+if errorlevel 1 goto error
+
 echo Saving Images...
 docker save trading-api-paper:latest -o trading-api-paper.tar
 docker save trading-worker-paper:latest -o trading-worker-paper.tar
+docker save trading-mcx-paper:latest -o trading-mcx-paper.tar
 
 echo Uploading...
 scp -i "%KEY%" trading-api-paper.tar %SERVER%:/home/ubuntu/trading/
@@ -29,11 +34,16 @@ if errorlevel 1 goto error
 scp -i "%KEY%" trading-worker-paper.tar %SERVER%:/home/ubuntu/trading/
 if errorlevel 1 goto error
 
+scp -i "%KEY%" trading-mcx-paper.tar %SERVER%:/home/ubuntu/trading/
+if errorlevel 1 goto error
+
 echo Deploying...
 
 ssh -i "%KEY%" %SERVER% "sudo docker load -i /home/ubuntu/trading/trading-api-paper.tar"
 
 ssh -i "%KEY%" %SERVER% "sudo docker load -i /home/ubuntu/trading/trading-worker-paper.tar"
+
+ssh -i "%KEY%" %SERVER% "sudo docker load -i /home/ubuntu/trading/trading-mcx-paper.tar"
 
 ssh -i "%KEY%" %SERVER% "sudo docker stop trading-api-paper || true"
 ssh -i "%KEY%" %SERVER% "sudo docker rm trading-api-paper || true"
@@ -41,17 +51,26 @@ ssh -i "%KEY%" %SERVER% "sudo docker rm trading-api-paper || true"
 ssh -i "%KEY%" %SERVER% "sudo docker stop trading-worker-paper || true"
 ssh -i "%KEY%" %SERVER% "sudo docker rm trading-worker-paper || true"
 
+ssh -i "%KEY%" %SERVER% "sudo docker stop trading-mcx-paper || true"
+ssh -i "%KEY%" %SERVER% "sudo docker rm trading-mcx-paper || true"
+
 ssh -i "%KEY%" %SERVER% "sudo docker run -d --name trading-api-paper --restart unless-stopped --network trading-network -p 8081:8080 -e ASPNETCORE_ENVIRONMENT=Production -e ASPNETCORE_URLS=http://+:8080 -e ConnectionStrings__DefaultConnection='Server=sqlserver;Database=TradingDB_Paper;User Id=sa;Password=%DB_PASSWORD%;TrustServerCertificate=True;Encrypt=False;' trading-api-paper:latest"
 
 ssh -i "%KEY%" %SERVER% "sudo docker run -d --name trading-worker-paper --restart unless-stopped --network trading-network -e DOTNET_ENVIRONMENT=Production -e ConnectionStrings__DefaultConnection='Server=sqlserver;Database=TradingDB_Paper;User Id=sa;Password=%DB_PASSWORD%;TrustServerCertificate=True;Encrypt=False;' trading-worker-paper:latest"
 
+REM MCX recorder: independent of the NSE worker. Read-only toward Groww, INSERT-only into the Mcx* tables
+REM (create them first with docs/create-mcx-tables.sql). Local files go to the mounted /data volume.
+ssh -i "%KEY%" %SERVER% "sudo docker run -d --name trading-mcx-paper --restart unless-stopped --network trading-network -v /home/ubuntu/trading/mcx-data:/data -e DOTNET_ENVIRONMENT=Production -e Mcx__RecordEnabled=true -e Mcx__WriteToDb=true -e Mcx__DataDir=/data -e ConnectionStrings__DefaultConnection='Server=sqlserver;Database=TradingDB_Paper;User Id=sa;Password=%DB_PASSWORD%;TrustServerCertificate=True;Encrypt=False;' trading-mcx-paper:latest"
+
 ssh -i "%KEY%" %SERVER% "rm -f /home/ubuntu/trading/trading-api-paper.tar"
 ssh -i "%KEY%" %SERVER% "rm -f /home/ubuntu/trading/trading-worker-paper.tar"
+ssh -i "%KEY%" %SERVER% "rm -f /home/ubuntu/trading/trading-mcx-paper.tar"
 
 ssh -i "%KEY%" %SERVER% "sudo docker ps"
 
 del trading-api-paper.tar
 del trading-worker-paper.tar
+del trading-mcx-paper.tar
 
 echo.
 echo ==========================

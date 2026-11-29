@@ -86,5 +86,38 @@ services:
 
     restart: unless-stopped
 
+  # MCX (CRUDEOIL / GOLD) forward-data recorder. Independent of trading-worker; read-only toward Groww.
+  # Needs the Mcx* tables first: docs/create-mcx-tables.sql
+  trading-mcx:
+    build:
+      context: ./src
+      dockerfile: Trading.Mcx/Dockerfile
+
+    container_name: trading-mcx
+
+    environment:
+      DOTNET_ENVIRONMENT: Production
+      Mcx__RecordEnabled: "true"
+      Mcx__WriteToDb: "true"
+      Mcx__DataDir: /data
+
+      ConnectionStrings__DefaultConnection: >
+        Server=sqlserver;
+        Database=TradingDb;
+        User Id=sa;
+        Password=${MSSQL_SA_PASSWORD};
+        TrustServerCertificate=True;
+        Encrypt=False;
+
+    volumes:
+      - mcxdata:/data
+
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+
+    restart: unless-stopped
+
 volumes:
   sqldata:
+  mcxdata:
